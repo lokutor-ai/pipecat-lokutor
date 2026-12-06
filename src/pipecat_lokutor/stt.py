@@ -1,22 +1,25 @@
 #
-# Copyright (c) 2024-2026, Daily
+# Copyright (c) 2024-2026, Lokutor AI
 #
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
 """Lokutor speech-to-text service for Pipecat.
 
-Streams 16 kHz mono PCM to Lokutor's ``/ws/stt`` WebSocket and turns the
-server's ``transcript`` messages into Pipecat transcription frames:
+Streams 16 kHz mono PCM to Lokutor's ``/ws/stt`` WebSocket (input at any other
+rate is resampled to 16 kHz first) and turns the server's ``transcript``
+messages into Pipecat transcription frames:
 
 - ``isFinal: false``  -> ``InterimTranscriptionFrame``
-- ``isFinal: true``   -> ``TranscriptionFrame`` (``finalized=True``)
+- ``isFinal: true``   -> ``TranscriptionFrame``
 
 Lokutor's endpoint ends a session when you send ``{"type": "end"}``: the server
-finalizes the utterance in progress, answers ``{"type": "status", "data": "done"}``
-and closes. When Pipecat's VAD reports that the user stopped speaking this
-service sends ``end`` (so the final transcript does not wait for the server's
-own 0.7 s silence timer) and then reopens the socket for the next utterance.
+sends the final transcript of the utterance in progress, answers
+``{"type": "status", "data": "done"}`` and closes. When Pipecat's VAD reports
+that the user stopped speaking this service sends ``end`` (so the final
+transcript does not wait for the server's own 0.7 s silence timer), reports the
+transcripts finalized when ``done`` arrives, and reopens the socket for the next
+utterance.
 """
 
 import asyncio
@@ -26,8 +29,6 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from loguru import logger
-from websockets.protocol import State
-
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -44,6 +45,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+from websockets.protocol import State
 
 # Languages Lokutor's recogniser understands (one model for all of them).
 LOKUTOR_STT_LANGUAGES = {
@@ -98,8 +100,9 @@ class LokutorSTTService(WebsocketSTTService):
             settings=LokutorSTTService.Settings(language=Language.ES),
         )
 
-    The pipeline's audio input must be 16 kHz mono (Pipecat's default).
-    Pass ``language=None`` in the settings to have the language detected.
+    Audio is sent at 16 kHz mono; input at another rate (8 kHz telephony, for
+    example) is resampled. Pass ``language=None`` in the settings to have the
+    language detected.
     """
 
     Settings = LokutorSTTSettings
@@ -121,7 +124,8 @@ class LokutorSTTService(WebsocketSTTService):
         Args:
             api_key: Lokutor API key (or a short-lived ``wst_`` ticket).
             base_url: WebSocket URL of the STT endpoint.
-            sample_rate: Must be 16000 or None (use the pipeline's rate, which must be 16000).
+            sample_rate: Input sample rate. None uses the pipeline's. Audio is
+                resampled to 16 kHz before it is sent.
             finalize_on_vad_stop: Send ``end`` when Pipecat's VAD reports the
                 user stopped speaking, instead of waiting for the server's
                 silence timer. The socket is reopened for the next utterance.
@@ -137,9 +141,6 @@ class LokutorSTTService(WebsocketSTTService):
         )
         if settings is not None:
             default_settings.apply_update(settings)
-
-        if sample_rate not in (None, LOKUTOR_STT_SAMPLE_RATE):
-            raise ValueError("Lokutor STT takes 16 kHz audio only")
 
         super().__init__(
             sample_rate=sample_rate,
@@ -160,16 +161,20 @@ class LokutorSTTService(WebsocketSTTService):
     def can_generate_metrics(self) -> bool:
         return True
 
+    @property
+    def send_sample_rate(self) -> int:
+        """Lokutor takes 16 kHz audio; Pipecat resamples other input rates to it.
+
+        Returns:
+            16000.
+        """
+        return LOKUTOR_STT_SAMPLE_RATE
+
     def language_to_service_language(self, language: Language) -> Optional[str]:
         return language_to_lokutor_stt_language(language)
 
     async def setup(self, setup: FrameProcessorSetup):
         await super().setup(setup)
-        if self.sample_rate != LOKUTOR_STT_SAMPLE_RATE:
-            raise ValueError(
-                f"Lokutor STT takes 16 kHz audio, the pipeline provides {self.sample_rate} Hz: "
-                "set audio_in_sample_rate=16000 in PipelineParams"
-            )
         await self._connect()
 
     async def stop(self, frame: EndFrame):
@@ -194,6 +199,8 @@ class LokutorSTTService(WebsocketSTTService):
         self._session_ending = True
         self._ready_event.clear()
         try:
+            # Answered by the final transcript, if any, and then "done".
+            self.request_finalize()
             await ws.send(json.dumps({"type": "end"}))
         except Exception as e:
             logger.warning(f"{self} failed to send end: {e}")
@@ -315,34 +322,35 @@ class LokutorSTTService(WebsocketSTTService):
             text = (data.get("data") or "").strip()
             if not text:
                 return
-            language = data.get("lang") or None
+            language = LOKUTOR_STT_LANGUAGES.get(str(data.get("lang") or "").split("-")[0].lower())
             if data.get("isFinal"):
-                await self.stop_processing_metrics()
-                await self._handle_transcription(text, True, language)
+                # Report usage before the transcription frame so tracing can
+                # attach it to the STT span the frame closes.
                 await self.emit_stt_usage_metrics()
                 await self.push_frame(
                     TranscriptionFrame(
-                        text,
-                        self._user_id,
-                        time_now_iso8601(),
-                        language,
-                        result=data,
-                        finalized=True,
+                        text, self._user_id, time_now_iso8601(), language, result=data
                     )
                 )
+                await self._handle_transcription(text, True, language)
             else:
                 await self.push_frame(
                     InterimTranscriptionFrame(
                         text, self._user_id, time_now_iso8601(), language, result=data
                     )
                 )
+        elif kind == "status" and data.get("data") == "done":
+            # The session has nothing more to send: the transcripts of the
+            # utterance are final.
+            self.confirm_finalize()
+            await self._push_transcription_finalized()
         elif kind == "error":
             await self.push_error(error_msg=f"Lokutor STT error: {data.get('data')}")
-        # {"type": "status", "data": "ready" | "done"} need no action here.
+        # {"type": "status", "data": "ready"} needs no action here.
 
     @traced_stt
     async def _handle_transcription(
-        self, transcript: str, is_final: bool, language: Optional[str] = None
+        self, transcript: str, is_final: bool, language: Optional[Language] = None
     ):
         """Record a transcription for tracing."""
         pass
