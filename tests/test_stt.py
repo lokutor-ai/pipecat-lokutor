@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 
-import pytest
-from websockets.asyncio.server import serve
-
-from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    InterimTranscriptionFrame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
+)
 from pipecat.transcriptions.language import Language
+from websockets.asyncio.server import serve
 
 from pipecat_lokutor import LokutorSTTService
 from pipecat_lokutor.stt import (
@@ -30,9 +32,11 @@ def test_language_mapping():
     assert language_to_lokutor_stt_language(None) is None
 
 
-def test_rejects_other_sample_rates():
-    with pytest.raises(ValueError):
-        LokutorSTTService(api_key="k", sample_rate=24000)
+def test_audio_is_sent_at_16khz_whatever_the_input_rate():
+    # Pipecat resamples input audio to send_sample_rate before run_stt, so an
+    # 8 kHz phone pipeline works too.
+    for rate in (None, 8000, 16000, 24000):
+        assert LokutorSTTService(api_key="k", sample_rate=rate).send_sample_rate == 16000
 
 
 def test_config_message_language_and_keyterms():
@@ -57,7 +61,6 @@ def _service(url: str) -> tuple[LokutorSTTService, list]:
         return None
 
     stt.push_frame = push_frame  # type: ignore[method-assign]
-    stt.stop_processing_metrics = noop  # type: ignore[method-assign]
     stt.emit_stt_usage_metrics = noop  # type: ignore[method-assign]
     stt._call_event_handler = noop  # type: ignore[method-assign]
     return stt, pushed
@@ -140,7 +143,12 @@ def test_partial_final_and_session_reopen():
     final = [f for f in pushed if isinstance(f, TranscriptionFrame)]
     assert [f.text for f in interim] == ["hel"]
     assert [f.text for f in final] == ["hello 1"]
-    assert final[0].finalized is True
+    # The final arrives before "done"; "done" is what says nothing more is
+    # coming, so it is reported then, as a TranscriptionFinalizedFrame.
+    assert final[0].finalized is False
+    kinds = [type(f) for f in pushed]
+    assert kinds.count(TranscriptionFinalizedFrame) == 1
+    assert kinds.index(TranscriptionFinalizedFrame) > kinds.index(TranscriptionFrame)
 
 
 def test_server_error_is_reported():

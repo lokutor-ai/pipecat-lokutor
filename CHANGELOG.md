@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+Requires `pipecat-ai>=1.17.0`. Tested with Pipecat 1.17.0 and 1.18.0.
+
+### TTS
+
+- Fixed: after an interruption, the next reply played the rest of the
+  interrupted one, and every later reply was shifted by one request. The
+  service now replaces the socket on an interruption
+  (`InterruptibleTTSService`), which also stops the interrupted synthesis.
+- Fixed: a synthesis failure is followed by `EOS` from the server; that `EOS`
+  ended the next request early. Error frames are now read in the server's
+  current shape (`data.code`, `data.message`).
+- Fixed: each sentence pushed its own `TTSStartedFrame`/`TTSStoppedFrame` on
+  top of the ones Pipecat pushes; a turn now has one of each.
+- Requests are sent as the text arrives and their audio is matched to its
+  context in order, so a turn's context closes when its last request ends
+  instead of after an idle timeout.
+- Every request carries `voice` and `language` (default `F1` and English).
+- New `Settings`: `voice`, `language`, `temperature`, changeable during a call
+  with `TTSUpdateSettingsFrame`. `voice_id=` and `params=` are deprecated;
+  `speed`, `steps` and `visemes` are ignored (they have no effect on Lokutor's
+  current model).
+- Languages updated to the 13 Lokutor speaks, plus the Spanish regions with
+  their own speakers (`es-MX`, `es-AR`, ...).
+- Audio is tagged 44.1 kHz and resampled to the pipeline's output rate;
+  `sample_rate` now defaults to the pipeline's.
+- Connects to `wss://api.lokutor.com/ws/tts` with the key in the `X-API-Key`
+  header (it was in the URL).
+
+### STT
+
+- Any input sample rate: audio is resampled to 16 kHz (`send_sample_rate`)
+  instead of refusing pipelines that are not at 16 kHz.
+- Transcripts are reported finalized when the server confirms the end of the
+  session (`done`), with Pipecat's `request_finalize`/`confirm_finalize`,
+  instead of marking every final transcript finalized.
+- `TranscriptionFrame.language` is a Pipecat `Language`.
+
+### Other
+
+- New example `examples/lokutor-voice-agent.py` (Lokutor STT, OpenAI LLM,
+  Lokutor TTS); it replaces the Groq example.
+- TTS tests against a local fake of `/ws/tts`.
+
 ## 0.3.0 (2026-11-03)
 
 - Added `LokutorSTTService`: streaming speech-to-text over Lokutor's `/ws/stt`
